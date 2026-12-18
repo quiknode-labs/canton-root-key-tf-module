@@ -307,7 +307,7 @@ default). The key ring and key names cannot be deleted in GCP and stay in the pr
 
 ```shell
 gcloud kms keys versions destroy "$KEY_VERSION"
-terraform -chdir="$TF_DIR" state list | xargs -n1 terraform -chdir="$TF_DIR" state rm
+terraform -chdir="$TF_DIR" state list | while IFS= read -r r; do terraform -chdir="$TF_DIR" state rm "$r"; done
 ```
 
 **AWS** — delete the alias and schedule the key deletion (7 to 30 days; `aws kms cancel-key-deletion` undoes
@@ -317,7 +317,7 @@ it until then).
 REGION=$(cut -d: -f4 <<<"$KEY_ARN")
 aws kms delete-alias --region "$REGION" --alias-name alias/<alias>
 aws kms schedule-key-deletion --region "$REGION" --key-id "$KEY_ARN" --pending-window-in-days 30
-terraform -chdir="$TF_DIR" state list | xargs -n1 terraform -chdir="$TF_DIR" state rm
+terraform -chdir="$TF_DIR" state list | while IFS= read -r r; do terraform -chdir="$TF_DIR" state rm "$r"; done
 ```
 
 ## References
