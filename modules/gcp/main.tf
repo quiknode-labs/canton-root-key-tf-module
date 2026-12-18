@@ -10,6 +10,9 @@ resource "google_kms_crypto_key" "root" {
   key_ring = google_kms_key_ring.root.id
   purpose  = "ASYMMETRIC_SIGN"
 
+  # How long a destroyed key version can still be restored. Cannot be changed after the key is created.
+  destroy_scheduled_duration = var.destroy_scheduled_duration
+
   version_template {
     algorithm        = "EC_SIGN_P256_SHA256"
     protection_level = "HSM"
@@ -45,9 +48,26 @@ resource "google_project_iam_audit_config" "kms" {
   service = "cloudkms.googleapis.com"
 
   audit_log_config {
+    log_type = "ADMIN_READ"
+  }
+  audit_log_config {
     log_type = "DATA_READ"
   }
   audit_log_config {
     log_type = "DATA_WRITE"
   }
+}
+
+# prevent_destroy only stops Terraform. Deleting the project would still destroy the key, so a lien blocks that.
+data "google_project" "root" {
+  count      = var.enable_project_lien ? 1 : 0
+  project_id = var.project_id
+}
+
+resource "google_resource_manager_lien" "root_key" {
+  count        = var.enable_project_lien ? 1 : 0
+  parent       = "projects/${data.google_project.root[0].number}"
+  restrictions = ["resourcemanager.projects.delete"]
+  origin       = "canton-root-namespace-key"
+  reason       = "This project holds a Canton root namespace key. Deleting the project destroys the validator identity."
 }

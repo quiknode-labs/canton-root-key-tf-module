@@ -17,13 +17,19 @@ with the operator.
 >
 > Use a dedicated GCP project or AWS account with as few administrators and signers as possible.
 
+> [!IMPORTANT]
+> **This repository is a reference example, provided as is, without warranty** (see [LICENSE](LICENSE)).
+> You own the root key, the cloud account that holds it and their security. Your validator operator never
+> holds or has access to the key. Review the modules and the commands with your own security team before
+> you use them, and rehearse the whole procedure on a test network before you do it for MainNet.
+
 | Module | Cloud | Key |
 | --- | --- | --- |
 | [`modules/gcp`](modules/gcp) | Google Cloud KMS | `EC_SIGN_P256_SHA256`, protection level `HSM` |
 | [`modules/aws`](modules/aws) | AWS KMS | `ECC_NIST_P256`, key usage `SIGN_VERIFY` |
 
 Both modules set `prevent_destroy` on the key, so `terraform destroy` cannot delete it. To retire a key, see
-[Retiring a key](#7-retiring-a-key).
+[Retiring a key](#8-retiring-a-key).
 
 ## Contents
 
@@ -33,7 +39,8 @@ Both modules set `prevent_destroy` on the key, so `terraform destroy` cannot del
 4. [Sign the root delegation](#4-sign-the-root-delegation)
 5. [Sign the delegation to the operator's intermediate key](#5-sign-the-delegation-to-the-operators-intermediate-key)
 6. [Send to your operator](#6-send-to-your-operator)
-7. [Retiring a key](#7-retiring-a-key)
+7. [Revoking or rotating the operator's key](#7-revoking-or-rotating-the-operators-key)
+8. [Retiring a key](#8-retiring-a-key)
 
 ## 1. Create the key in GCP
 
@@ -44,12 +51,19 @@ Both modules set `prevent_destroy` on the key, so `terraform destroy` cannot del
 | Principal running `terraform apply` | `roles/cloudkms.admin` on the project | Create the key ring and key, and set the key's IAM policy |
 | | `roles/cloudkms.publicKeyViewer` on the project (or the key) | Read the public key (module output) |
 | | `roles/resourcemanager.projectIamAdmin` on the project | Only with `enable_kms_data_access_logs = true` (the default): turn on KMS data-access audit logs |
+| | `roles/resourcemanager.lienModifier` on the project | Only with `enable_project_lien = true`: place the lien that blocks project deletion |
 | Signers (`signers`) | `roles/cloudkms.signerVerifier` on the key, granted by the module | Sign the certificates and read the public key |
 
 The Cloud KMS API must be enabled: `gcloud services enable cloudkms.googleapis.com --project <project>`.
 
 Anyone with `Owner`, `Cloud KMS Admin` or `Security Admin` on the project can grant themselves signing.
 Keep those roles to as few people as possible.
+
+`prevent_destroy` only stops Terraform. **Deleting the project also destroys the key**, once the project's
+recovery period ends. Set `enable_project_lien = true` so the project cannot be deleted while the lien exists.
+
+The audit logs record every signature and every read of the key's configuration. Anyone who administers
+the project can turn them off or delete them, so consider exporting them to a log sink in another project.
 
 ### Example
 
@@ -126,6 +140,16 @@ IAM policy for the principal running `terraform apply` (replace `<account id>` a
 Use IAM role ARNs as principals. For an IAM Identity Center (SSO) role, use the role's full ARN, including
 its path: `aws iam get-role --role-name <role name> --query Role.Arn`.
 
+> [!CAUTION]
+> **Do not rely on IAM Identity Center (SSO) roles alone.** Because the key policy has no account-wide
+> statement, only the listed roles can manage or use the key. If a listed role is deleted and created again,
+> which happens when an Identity Center permission set is removed and reassigned, the key policy no longer
+> matches it. If that happens to every listed role, nobody can manage or sign with the key until AWS Support
+> restores access.
+>
+> Add at least one dedicated IAM role that you create and keep yourself (not an Identity Center role) to
+> `key_administrators`, and one to `signers`. Never delete these roles while the identity is in use.
+
 ### Example
 
 `main.tf`:
@@ -156,9 +180,23 @@ terraform init
 terraform apply
 ```
 
-KMS calls, including every `Sign`, are recorded in CloudTrail.
+KMS calls, including every `Sign`, are recorded in CloudTrail. Without a trail, CloudTrail keeps only the
+last 90 days of events, so create a trail that delivers to S3 if the account does not have one.
 
 ## 3. Prepare the signing environment
+
+### Signer access
+
+Anyone who can sign with the root key can hand the identity to a key of their own. The key is needed only a
+few times in its life: at setup, when the operator's key is rotated or revoked, and possibly after a network
+protocol upgrade. So:
+
+- Give signing access only for the time of a signing session, and remove it afterwards. Remove the principal
+  from `signers` and apply, or use a role that people can assume only with approval.
+- Alert on every use of the key: `AsymmetricSign` in the GCP audit logs, `Sign` in CloudTrail. Any signature
+  outside a planned session is an incident.
+
+### Tools and inputs
 
 You need:
 
@@ -170,6 +208,12 @@ You need:
   [Canton releases](https://github.com/digital-asset/canton/releases), and keep its
   `scripts/offline-root-key` and `scripts/topology` directories side by side. Run every command below from
   `scripts/offline-root-key`.
+
+**Protocol version.** The certificates are built for one synchronizer protocol version. Always pass the value
+your operator gives you: if you omit `--protocol-version`, the scripts use their default (36 in Canton 3.7),
+and a certificate built for a newer version is rejected by a network that still runs an older one. The node
+cannot convert a certificate to another protocol version, because it does not have your root key. After a
+network protocol upgrade, your operator may therefore ask you to sign both certificates again.
 
 Export the root public key as DER (X.509 SPKI), the format `prepare-cert.sh` reads:
 
@@ -265,12 +309,12 @@ It must match the SHA-256 your operator gave you.
 - `target_key` is a signing key with namespace usage. Its `keySpec` is `SIGNING_KEY_SPEC_EC_P256` or
   `SIGNING_KEY_SPEC_EC_P384`, depending on the operator's Canton version. Either works with a P-256 root key.
 - The restriction is `can_sign_all_but_namespace_delegations`.
-- The target key's fingerprint equals the one your operator gave you. Recompute it from the printed
-  `target_key` public key:
+- The target key's fingerprint equals the one your operator gave you. Recompute it from the `publicKey`
+  value inside the printed `target_key`:
 
   ```shell
-  K=<target_key public_key from the printed transaction>
-  (printf '\x00\x00\x00\x0c'; echo "$K" | base64 -d) | shasum -a 256 | sed 's/^/1220/'
+  K=<publicKey value of target_key in the printed transaction>
+  (printf '\x00\x00\x00\x0c'; echo "$K" | base64 -d) | shasum -a 256 | cut -d' ' -f1 | sed 's/^/1220/'
   ```
 
 If any check fails, stop and contact your operator.
@@ -292,9 +336,50 @@ kms_sign intermediate_namespace
 - your root namespace fingerprint (`1220…`)
 
 Nothing else. Use a channel that guarantees the files are not altered in transit, and confirm the checksums
-over a second channel. Then delete `$CERTS`: nothing in it is secret, but nothing in it is needed either.
+and your root fingerprint over a second channel.
 
-## 7. Retiring a key
+**Keep `intermediate_namespace.prep`.** Copy it somewhere durable, for example next to your Terraform
+configuration: you need it to revoke the operator's key later (see
+[Revoking or rotating the operator's key](#7-revoking-or-rotating-the-operators-key)). It is not secret.
+Keeping both `.cert` files as a record is also reasonable. `$CERTS` is under `/tmp`, which is emptied on
+reboot on many systems, so do not leave the only copy there. The other files can be deleted: nothing in
+`$CERTS` is secret.
+
+## 7. Revoking or rotating the operator's key
+
+Only your root key can do this. Prepare the signing environment as in [step 3](#3-prepare-the-signing-environment),
+and ask your operator for the **current** protocol version.
+
+**Revoke a delegation.** You need the `.prep` file of the delegation, kept in step 6:
+
+```shell
+./prepare-cert.sh --revoke-delegation <path to>/intermediate_namespace.prep \
+  --protocol-version <protocol version> \
+  --output "$CERTS/revoke_intermediate"
+```
+
+Check the printed transaction before signing: `operation` is `TOPOLOGY_CHANGE_OP_REMOVE`, `target_key` is
+the key you mean to revoke, and `serial` is one higher than in the delegation. Then:
+
+```shell
+kms_sign revoke_intermediate
+
+./assemble-cert.sh --prepared-transaction "$CERTS/revoke_intermediate.prep" \
+  --signature "$CERTS/revoke_intermediate.signature" \
+  --signature-algorithm ecdsa256 --output "$CERTS/revoke_intermediate"
+```
+
+Send `revoke_intermediate.cert` to whoever operates the node, to load it on the network. From then on the
+revoked key can authorize nothing new in your namespace. What it authorized before, such as the node's
+registered signing and encryption keys, stays in place until it is replaced under a new delegation.
+
+**Rotate the operator's key.** The operator sends a new intermediate public key. Sign a delegation to it
+([step 5](#5-sign-the-delegation-to-the-operators-intermediate-key), with a new `--output` name), and keep its
+`.prep` file. Once the operator confirms the node uses the new key, revoke the old delegation as above.
+
+**If you suspect the operator's key is compromised,** revoke its delegation at once and tell your operator.
+
+## 8. Retiring a key
 
 A root namespace key is retired only when its identity is no longer used. Destroying the key does not stop
 the node, but nothing can be delegated or revoked in its namespace afterwards.
@@ -302,8 +387,10 @@ the node, but nothing can be delegated or revoked in its namespace afterwards.
 `prevent_destroy` blocks `terraform destroy`, so retire the key with the cloud CLI and then remove it from the
 Terraform state.
 
-**GCP** — destroy the key version (it is deleted after the key's destroy-scheduled duration, 30 days by
-default). The key ring and key names cannot be deleted in GCP and stay in the project.
+**GCP** — destroy the key version (it is deleted after the key's `destroy_scheduled_duration`, 30 days by
+default). The key ring and key names cannot be deleted in GCP and stay in the project. If you set
+`enable_project_lien`, the lien stays on the project until you delete it
+(`gcloud alpha resource-manager liens list`, then `liens delete <lien name>`).
 
 ```shell
 gcloud kms keys versions destroy "$KEY_VERSION"
