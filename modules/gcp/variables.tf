@@ -35,3 +35,15 @@ variable "enable_kms_data_access_logs" {
   type        = bool
   default     = true
 }
+
+variable "destroy_scheduled_duration" {
+  description = "How long a destroyed key version can still be restored, in seconds with an \"s\" suffix. Cannot be changed after the key is created."
+  type        = string
+  default     = "2592000s" # 30 days
+}
+
+variable "enable_project_lien" {
+  description = "Place a lien on the project so it cannot be deleted while it holds the root key. Needs roles/resourcemanager.lienModifier for the principal running terraform apply."
+  type        = bool
+  default     = false
+}
